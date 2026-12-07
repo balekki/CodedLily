@@ -337,6 +337,7 @@ addEventListener('keydown', e => {
   if (k === 'h') hint.style.display = hint.style.display === 'none' ? 'block' : 'none';
 });
 if (new URLSearchParams(location.search).has('caption')) cap.style.display = 'block';
+if (matchMedia('(pointer: coarse)').matches) hint.style.display = 'none';
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
