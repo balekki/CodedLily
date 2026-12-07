@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Coded Lily</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block}
+  #cap{position:fixed;left:0;right:0;top:42%;text-align:center;color:#fff;
+       font:600 clamp(22px,4.2vw,44px)/1.25 "Helvetica Neue",Arial,sans-serif;
+       text-shadow:0 2px 8px #000;pointer-events:none;display:none}
+  #hint{position:fixed;left:12px;bottom:10px;color:#555;font:12px monospace}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="cap">Who needs flowers ?<br>If u can code them!</div>
+<div id="hint">sürükle: döndür · tekerlek: zoom · C: yazı · R: dönme aç/kapa · H: gizle</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- seeded random ----------
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const rnd = (a, b) => a + (b - a) * rand();
+const gauss = () => (rand() + rand() + rand() - 1.5) / 1.5;
+
+// ---------- vector helpers ----------
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const mul = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = Math.hypot(...a) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const mix = (a, b, t) => [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t];
+const clamp = (x, a=0, b=1) => Math.max(a, Math.min(b, x));
+const smooth = (a, b, x) => { const t = clamp((x-a)/(b-a)); return t*t*(3-2*t); };
+
+// ---------- buffers ----------
+const PTS = { p: [], c: [] };          // point cloud
+const FUZZ = { p: [], c: [] };         // white hair segments
+const CONN = { p: [], c: [] };         // grey connection lines
+const surfSamples = [];                // samples used for the connection web
+
+function put(buf, p, col) { buf.p.push(p[0], p[1], p[2]); buf.c.push(col[0], col[1], col[2]); }
+function seg(buf, a, b, ca, cb) { put(buf, a, ca); put(buf, b, cb || ca); }
+
+// orthonormal frame from an axis
+function frame(ax) {
+  const n = norm(ax);
+  const up = Math.abs(n[1]) < 0.9 ? [0,1,0] : [1,0,0];
+  const d1 = norm(cross(n, up));
+  const d2 = cross(n, d1);
+  return [n, d1, d2];
+}
+
+// ---------- palette ----------
+const PINK = [0.86, 0.06, 0.38], DEEP = [0.62, 0.02, 0.22], WHITE = [1.0, 0.86, 0.95];
+const LIME = [0.72, 0.86, 0.22], SPOT = [0.36, 0.0, 0.10], GREEN = [0.16, 0.45, 0.18];
+const ORANGE = [0.92, 0.42, 0.06];
+const WILT_A = [0.85, 0.78, 0.45], WILT_B = [0.55, 0.42, 0.22];
+
+// ---------- one petal ----------
+// c: flower centre, n: flower axis, d: radial dir of this petal
+function petal(c, n, d, L, opt) {
+  const W = L * (opt.inner ? 0.27 : 0.22);
+  const side = cross(n, d);
+  const wilt = opt.wilt;
+  const count = opt.count;
+  // spots in (u,v) petal space
+  const spots = [];
+  for (let i = 0; i < (wilt ? 14 : 110); i++)
+    spots.push([rnd(0.12, 0.88), rnd(-0.8, 0.8), rnd(0.006, 0.018)]);
+
+  // centre line: integrate a curve that bends from the axis outward and recurves backwards
+  const STEPS = 240, line = [], tang = [];
+  let p = [...c];
+  const t0 = wilt ? 0.15 : 0.35, t1 = wilt ? 2.4 : (opt.inner ? 2.05 : 2.25);
+  for (let i = 0; i <= STEPS; i++) {
+    const u = i / STEPS;
+    const th = t0 + (t1 - t0) * Math.pow(u, 1.6);
+    let dir = add(mul(n, Math.cos(th)), mul(d, Math.sin(th)));
+    if (wilt) dir = norm(add(dir, [0, -0.9 * u, 0]));         // droop
+    line.push(p); tang.push(dir);
+    p = add(p, mul(dir, L / STEPS));
+  }
+
+  for (let k = 0; k < count; k++) {
+    const u = Math.pow(rand(), 0.85);
+    let v = rand() * 2 - 1;
+    const fi = u * STEPS, i0 = Math.min(STEPS - 1, fi | 0), fr = fi - i0;
+    const base = mix(line[i0], line[i0 + 1], fr), tg = norm(mix(tang[i0], tang[i0 + 1], fr));
+    const nrm = norm(cross(tg, side));
+    // width profile: narrow base, wide middle, sharp tip
+    const w = W * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.9) * (1 - 0.15 * u);
+    const ruffle = Math.sin(u * 26 + opt.phase) * 0.012 * L * Math.pow(Math.abs(v), 3);
+    const twist = opt.twist * u * v;
+    const cup = -0.12 * W * v * v;                           // gutter along the midrib
+    let q = add(base, mul(side, v * w));
+    q = add(q, mul(nrm, cup + ruffle + twist * W * 0.4));
+    q = add(q, mul(nrm, gauss() * 0.002));
+
+    // colour
+    const av = Math.abs(v);
+    let col;
+    if (wilt) {
+      col = mix(WILT_A, WILT_B, clamp(u * 0.8 + rand() * 0.3));
+      col = mix(col, [0.75, 0.82, 0.35], (1 - smooth(0.0, 0.25, av)) * 0.6);
+      col = mix(col, [0.7, 0.55, 0.5], smooth(0.75, 1, av) * 0.5);
+    } else {
+      col = mix(PINK, DEEP, clamp(0.25 + 0.35 * Math.sin(u * 9 + v * 3) * 0.5 + rand() * 0.15));
+      const stripe = (1 - smooth(0.05, 0.22, av)) * (1 - smooth(0.35, 0.75, u));
+      col = mix(col, LIME, stripe * 0.95);
+      col = mix(col, LIME, (1 - smooth(0.04, 0.16, u)) * 0.9);
+      col = mix(col, WHITE, smooth(0.78, 0.97, av) * 0.9 + smooth(0.92, 1, u) * 0.5);
+    }
+    for (const s of spots) {
+      const du = u - s[0], dv = (v - s[1]) * 0.35;
+      if (du * du + dv * dv < s[2] * s[2]) { col = mix(col, SPOT, wilt ? 0.5 : 0.85); break; }
+    }
+    const shade = 0.82 + 0.18 * rand();
+    col = mul(col, shade);
+    put(PTS, q, col);
+
+    if (rand() < 0.05) surfSamples.push(q);
+
+    // edge hairs
+    if (!wilt && av > 0.93 && rand() < 0.55) {
+      const out = norm(add(mul(side, Math.sign(v)), mul(nrm, gauss() * 0.9)));
+      const hl = L * rnd(0.008, 0.045);
+      const tip = add(q, add(mul(out, hl), mul(nrm, gauss() * hl * 0.6)));
+      seg(FUZZ, q, tip, [0.95, 0.82, 0.95], [0.75, 0.75, 0.85]);
+    }
+    if (wilt && av > 0.9 && rand() < 0.15) {
+      const out = norm(add(mul(side, Math.sign(v)), mul(nrm, gauss())));
+      seg(FUZZ, q, add(q, mul(out, L * rnd(0.01, 0.04))), [0.8, 0.75, 0.6]);
+    }
+  }
+}
+
+// ---------- stamens & pistil ----------
+function stamens(c, n, L) {
+  const [ax, d1, d2] = frame(n);
+  for (let s = 0; s < 6; s++) {
+    const ang = s / 6 * Math.PI * 2 + 0.3;
+    const rd = add(mul(d1, Math.cos(ang)), mul(d2, Math.sin(ang)));
+    const len = L * rnd(0.75, 0.9);
+    let p = [...c], end;
+    for (let i = 0; i < 160; i++) {
+      const u = i / 160;
+      const dir = norm(add(mul(ax, 1.1 - u * 0.5), mul(rd, 0.35 + u * 0.5)));
+      p = add(p, mul(dir, len / 160));
+      put(PTS, add(p, [gauss()*0.003, gauss()*0.003, gauss()*0.003]), mix([0.8,0.9,0.35], [0.95,0.85,0.5], u));
+    }
+    end = p;
+    // anther: small elongated blob, orange-brown
+    const perp = norm(cross(rd, ax));
+    for (let i = 0; i < 700; i++) {
+      const t = rand() * 2 - 1;
+      const q = add(add(end, mul(perp, t * L * 0.07)), [gauss()*0.012, gauss()*0.012, gauss()*0.012]);
+      put(PTS, q, mix(ORANGE, [0.55, 0.18, 0.04], rand() * 0.6));
+    }
+  }
+  // pistil
+  let p = [...c];
+  for (let i = 0; i < 200; i++) {
+    p = add(p, mul(norm(add(ax, mul(d1, 0.25))), L * 0.75 / 200));
+    put(PTS, add(p, [gauss()*0.004, gauss()*0.004, gauss()*0.004]), [0.6, 0.78, 0.25]);
+  }
+  for (let i = 0; i < 220; i++)
+    put(PTS, add(p, [gauss()*0.02, gauss()*0.02, gauss()*0.02]), [0.55, 0.12, 0.25]);
+}
+
+// ---------- lily ----------
+function addLily(c, a, L, opt = {}) {
+  const [n, d1, d2] = frame(a);
+  const wilt = !!opt.wilt;
+  const per = opt.n || 34000;
+  for (let i = 0; i < 6; i++) {
+    const inner = i % 2 === 1;
+    const ang = i / 6 * Math.PI * 2 + rnd(-0.08, 0.08);
+    const d = add(mul(d1, Math.cos(ang)), mul(d2, Math.sin(ang)));
+    petal(c, n, d, L * (inner ? 0.96 : 1), { inner, wilt, count: per, phase: rnd(0, 6), twist: rnd(-0.3, 0.3) });
+  }
+  if (!wilt) stamens(c, n, L);
+}
+
+// ---------- stem (tube of points) ----------
+function addStem(a, b, root, r) {
+  // quadratic bezier: root -> b -> a
+  for (let k = 0; k < 9000; k++) {
+    const t = rand();
+    const p = add(add(mul(root, (1-t)*(1-t)), mul(b, 2*(1-t)*t)), mul(a, t*t));
+    const tg = norm(add(mul(sub(b, root), 2*(1-t)), mul(sub(a, b), 2*t)));
+    const [, e1, e2] = frame(tg);
+    const ang = rand() * Math.PI * 2;
+    const q = add(p, add(mul(e1, Math.cos(ang) * r), mul(e2, Math.sin(ang) * r)));
+    const lit = 0.6 + 0.4 * Math.max(0, Math.cos(ang));
+    put(PTS, q, mul(mix(GREEN, [0.3, 0.6, 0.25], rand() * 0.4), lit));
+    if (rand() < 0.02) surfSamples.push(q);
+  }
+}
+
+// ---------- leaf ----------
+function addLeaf(base, dir, roll, droop) {
+  const d = norm(dir);
+  const [, e1] = frame(d);
+  const side = norm(add(mul(e1, Math.cos(roll)), mul(cross(d, e1), Math.sin(roll))));
+  const L = 0.85, W = 0.11;
+  for (let k = 0; k < 9000; k++) {
+    const u = rand(), v = rand() * 2 - 1;
+    const w = W * Math.sin(Math.PI * Math.pow(u, 0.7));
+    let p = add(base, mul(d, u * L));
+    p = add(p, [0, -droop * u * u * L, 0]);
+    p = add(p, mul(side, v * w));
+    const nr = norm(cross(d, side));
+    p = add(p, mul(nr, -0.15 * W * v * v));
+    const col = mix([0.12, 0.38, 0.14], [0.35, 0.62, 0.25], clamp(0.5 + 0.5 * v * 0.8 + gauss() * 0.15));
+    put(PTS, p, mix(col, [0.4, 0.65, 0.3], (1 - smooth(0, 0.1, Math.abs(v))) * 0.5));
+  }
+}
+
+// ---------- bud ----------
+function addBud(c, a) {
+  const [n, d1, d2] = frame(a);
+  const L = 0.38, R = 0.065;
+  for (let k = 0; k < 7000; k++) {
+    const u = rand(), ang = rand() * Math.PI * 2;
+    const r = R * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.65)), 0.8);
+    const ridge = 1 + 0.12 * Math.abs(Math.sin(ang * 3));
+    const p = add(add(c, mul(n, u * L)), add(mul(d1, Math.cos(ang) * r * ridge), mul(d2, Math.sin(ang) * r * ridge)));
+    const lit = 0.65 + 0.35 * Math.max(0, Math.cos(ang - 0.5));
+    put(PTS, p, mul(mix([0.55, 0.75, 0.25], [0.8, 0.9, 0.45], u), lit));
+    if (rand() < 0.03) surfSamples.push(p);
+  }
+}
+
+// ---------- scene ----------
+function buildScene() {
+  const root = [0.0, -1.95, 0];
+  const F = [
+    { c: [-0.42, 0.78, 0.00], a: [-0.45, 0.35, 0.82], L: 1.05 },
+    { c: [ 0.48, 0.22, 0.28], a: [ 0.30, 0.05, 0.95], L: 1.05 },
+    { c: [-0.40,-0.62, 0.22], a: [-0.30, -0.35, 0.89], L: 1.0 },
+  ];
+  const wilt = { c: [0.72, -0.75, -0.05], a: [0.25, -0.95, 0.2], L: 0.5 };
+  const bud  = { c: [0.32, 1.15, -0.3],  a: [0.2, 0.97, 0.1] };
+  for (const f of [...F, wilt, bud]) {
+    const ax = norm(f.a), back = [f.c[0] - ax[0] * 0.7, f.c[1] - 0.6, f.c[2] - ax[2] * 0.7];
+    addStem(f.c, back, root, 0.028);
+  }
+  addLeaf([0.05, 0.75, -0.3], [0.2, 0.9, 0.3], 0.3, 0.9);
+  addLeaf([0.1, -0.2, -0.3], [-0.1, 0.9, 0.3], 2.6, 0.85);
+  addLeaf([0.2, -0.5, -0.35], [0.5, 0.7, 0.3], 0.0, 0.95);
+  addLeaf([0.1, -1.1, -0.2], [-0.5, 0.6, 0.4], 3.3, 0.8);
+  addLeaf([0.55, 0.9, -0.4], [0.6, 0.6, 0.2], 0.4, 0.7);
+  addBud(bud.c, bud.a);
+  addLily(wilt.c, wilt.a, wilt.L, { wilt: true, n: 9000 });
+  for (const f of F) addLily(f.c, f.a, f.L);
+
+  // grey web: link surface samples that sit at roughly the same height
+  const bins = new Map(), bh = 0.022;
+  surfSamples.forEach(p => {
+    const k = Math.floor(p[1] / bh);
+    if (!bins.has(k)) bins.set(k, []);
+    bins.get(k).push(p);
+  });
+  let made = 0, guard = 0;
+  while (made < 4500 && guard++ < 200000) {
+    const a = surfSamples[rand() * surfSamples.length | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + ((rand() * 3 | 0) - 1));
+    if (!row) continue;
+    const b = row[rand() * row.length | 0];
+    const dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.25 || dx > 1.3) continue;
+    const z = Math.min(a[2], b[2]) - rnd(0.35, 0.8), g = rnd(0.2, 0.5);
+    const col = [g, g * 0.95, g * 0.93];
+    put(CONN, [a[0], a[1], z], col);
+    put(CONN, [b[0], b[1], z], col);
+    made++;
+  }
+}
+buildScene();
+
+// ---------- three.js ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(0, 0.05, 6.2);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0.05, 0);
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.6;
+controls.minAzimuthAngle = -Infinity;
+
+function geo(buf) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(buf.p, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(buf.c, 3));
+  return g;
+}
+const group = new THREE.Group();
+scene.add(group);
+
+// round, soft points
+const sprite = (() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 32;
+  const x = cv.getContext('2d'), gr = x.createRadialGradient(16,16,0,16,16,16);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.9)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = gr; x.fillRect(0,0,32,32);
+  return new THREE.CanvasTexture(cv);
+})();
+
+const conn = new THREE.LineSegments(geo(CONN), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.22, depthWrite: false }));
+const pts  = new THREE.Points(geo(PTS), new THREE.PointsMaterial({ size: 0.017, vertexColors: true, map: sprite, alphaTest: 0.25, sizeAttenuation: true }));
+const fuzz = new THREE.LineSegments(geo(FUZZ), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.8, depthWrite: false }));
+group.add(conn, pts, fuzz);
+
+console.log('points:', PTS.p.length / 3, 'hairs:', FUZZ.p.length / 6, 'links:', CONN.p.length / 6);
+
+// ---------- keys ----------
+const cap = document.getElementById('cap'), hint = document.getElementById('hint');
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'c') cap.style.display = cap.style.display === 'block' ? 'none' : 'block';
+  if (k === 'r') controls.autoRotate = !controls.autoRotate;
+  if (k === 'h') hint.style.display = hint.style.display === 'none' ? 'block' : 'none';
+});
+if (new URLSearchParams(location.search).has('caption')) cap.style.display = 'block';
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  group.rotation.z = Math.sin(t * 0.7) * 0.015;       // gentle sway
+  group.position.y = Math.sin(t * 0.9) * 0.01;
+  controls.update();
+  renderer.render(scene, camera);
+});
+window.__ready = true;
+</script>
+</body>
+</html>
