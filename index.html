@@ -295,7 +295,8 @@ document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
 const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.01, 100);
-camera.position.set(0, 0.05, 6.2);
+const fitDist = () => 6.2 * Math.max(1, 0.62 / camera.aspect);
+camera.position.set(0, 0.05, fitDist());
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.target.set(0, 0.05, 0);
@@ -341,6 +342,7 @@ if (matchMedia('(pointer: coarse)').matches) hint.style.display = 'none';
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  camera.position.setLength(fitDist());
   renderer.setSize(innerWidth, innerHeight);
 });
 
